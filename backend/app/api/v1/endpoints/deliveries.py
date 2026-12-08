@@ -1,3 +1,4 @@
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -5,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.models.delivery import Delivery
+from app.models.delivery_assignment import DeliveryAssignment
 from app.schemas.delivery import (
     DeliveryCreate,
     DeliveryRead,
@@ -29,6 +31,8 @@ STATUS_TRANSITIONS = {
     "cancelled": set(),
 }
 
+ACTIVE_ASSIGNMENT_STATUSES = ("assigned", "in_progress")
+
 
 def get_delivery_or_404(
     delivery_id: int,
@@ -43,6 +47,22 @@ def get_delivery_or_404(
         )
 
     return delivery
+
+
+def has_active_assignment(
+    delivery_id: int,
+    db: Session,
+) -> bool:
+    assignment_id = db.scalar(
+        select(DeliveryAssignment.id)
+        .where(
+            DeliveryAssignment.delivery_id == delivery_id,
+            DeliveryAssignment.status.in_(ACTIVE_ASSIGNMENT_STATUSES),
+        )
+        .limit(1)
+    )
+
+    return assignment_id is not None
 
 
 @router.post(
@@ -122,6 +142,15 @@ def update_delivery(
             detail="Only pending deliveries can be edited.",
         )
 
+    if has_active_assignment(delivery.id, db):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "A delivery with an active dispatch assignment "
+                "cannot be edited. Cancel its assignment first."
+            ),
+        )
+
     updates = payload.model_dump(exclude_unset=True)
 
     if not updates:
@@ -182,6 +211,15 @@ def update_delivery_status(
 ) -> Delivery:
     delivery = get_delivery_or_404(delivery_id, db)
 
+    if has_active_assignment(delivery.id, db):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Delivery status is controlled by its active dispatch "
+                "assignment and must be changed through route execution."
+            ),
+        )
+
     allowed_next = STATUS_TRANSITIONS[delivery.status]
 
     if payload.status not in allowed_next:
@@ -195,7 +233,14 @@ def update_delivery_status(
 
     delivery.status = payload.status
 
-    db.commit()
-    db.refresh(delivery)
+    try:
+        db.commit()
+        db.refresh(delivery)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The delivery status update conflicts with a database constraint.",
+        ) from exc
 
     return delivery
