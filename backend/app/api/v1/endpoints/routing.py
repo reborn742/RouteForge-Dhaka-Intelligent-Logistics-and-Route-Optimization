@@ -1,11 +1,11 @@
-
 from __future__ import annotations
 
 from typing import Any
 
 import networkx as nx
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
+from app.api.v1.dependencies import require_roles
 from app.algorithms.shortest_path.engine import astar, dijkstra
 from app.geospatial.graph import (
     find_nearest_node,
@@ -27,6 +27,9 @@ from app.schemas.routing import (
 router = APIRouter(
     prefix="/routing",
     tags=["Routing"],
+    dependencies=[
+        Depends(require_roles("admin", "dispatcher")),
+    ],
 )
 
 MAX_SNAPPING_DISTANCE_M = 1_000.0
@@ -97,7 +100,10 @@ def _load_routing_data() -> tuple[nx.MultiDiGraph, Any]:
     except (FileNotFoundError, OSError, ValueError, KeyError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="The routing network or operating boundary is unavailable or invalid.",
+            detail=(
+                "The routing network or operating boundary "
+                "is unavailable or invalid."
+            ),
         ) from exc
 
 
@@ -121,7 +127,7 @@ def calculate_shortest_path(
         boundary,
     ):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Origin is outside the Dhaka operating area (DNCC and DSCC).",
         )
 
@@ -131,7 +137,7 @@ def calculate_shortest_path(
         boundary,
     ):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 "Destination is outside the Dhaka operating area "
                 "(DNCC and DSCC)."
@@ -158,7 +164,7 @@ def calculate_shortest_path(
 
     if start_snap_distance > MAX_SNAPPING_DISTANCE_M:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 "Origin is too far from the downloaded road network. "
                 f"Nearest road node is {start_snap_distance:.1f} m away."
@@ -167,7 +173,7 @@ def calculate_shortest_path(
 
     if end_snap_distance > MAX_SNAPPING_DISTANCE_M:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 "Destination is too far from the downloaded road network. "
                 f"Nearest road node is {end_snap_distance:.1f} m away."
@@ -196,7 +202,7 @@ def calculate_shortest_path(
 
         except nx.NetworkXNoPath as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=(
                     f"No directed road route exists using "
                     f"{algorithm_name}."
@@ -206,7 +212,10 @@ def calculate_shortest_path(
         except (ValueError, KeyError, TypeError, RuntimeError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="The routing engine encountered invalid road-network data.",
+                detail=(
+                    "The routing engine encountered invalid "
+                    "road-network data."
+                ),
             ) from exc
 
     return RoutingResponse(

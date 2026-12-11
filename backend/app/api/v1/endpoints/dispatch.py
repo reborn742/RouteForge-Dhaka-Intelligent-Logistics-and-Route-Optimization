@@ -1,7 +1,7 @@
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -10,6 +10,12 @@ from app.algorithms.route_optimization.engine import (
     DeliveryInput,
     optimize_delivery_route,
 )
+from app.api.v1.dependencies import get_current_user
+from app.api.v1.dispatch_permissions import (
+    authorize_dispatch_request,
+    get_operator_vehicle_ids,
+)
+from app.core.audit import record_audit_event
 from app.db.session import get_db
 from app.geospatial.graph import (
     load_operating_boundary,
@@ -20,6 +26,7 @@ from app.models.delivery_assignment import DeliveryAssignment
 from app.models.dispatch import DispatchRun
 from app.models.fleet import Vehicle
 from app.models.route_stop import RouteStop
+from app.models.user import User
 from app.schemas.dispatch import (
     AssignmentCreate,
     DeliveryAssignmentRead,
@@ -30,7 +37,11 @@ from app.schemas.dispatch import (
 )
 
 
-router = APIRouter(prefix="/dispatch/runs", tags=["Dispatch"])
+router = APIRouter(
+    prefix="/dispatch/runs",
+    tags=["Dispatch"],
+    dependencies=[Depends(authorize_dispatch_request)],
+)
 
 ACTIVE_ASSIGNMENT_STATUSES = ("assigned", "in_progress")
 
@@ -40,6 +51,31 @@ NON_TERMINAL_RUN_STATUSES = (
     "ready",
     "in_progress",
 )
+
+
+def get_request_id(request: Request) -> str | None:
+    return getattr(request.state, "request_id", None)
+
+
+def audit_dispatch_event(
+    db: Session,
+    request: Request,
+    actor: User,
+    *,
+    action: str,
+    resource_type: str,
+    resource_id: int | str,
+    details: dict | None = None,
+) -> None:
+    record_audit_event(
+        db,
+        actor=actor,
+        action=action,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        request_id=get_request_id(request),
+        details=details,
+    )
 
 
 def begin_write_transaction(db: Session) -> None:
@@ -170,7 +206,6 @@ def build_dispatch_run_detail(
         .order_by(DeliveryAssignment.id)
     ).all()
 
-    # Intentionally include cancelled assignments and stops in the detail.
     stops = get_ordered_stops(run.id, db)
 
     return DispatchRunDetail(
@@ -251,7 +286,6 @@ def validate_route_for_execution(
 
     all_stops = get_ordered_stops(run.id, db)
 
-    # Cancelled assignments must not retain executable stops.
     for stop in all_stops:
         if (
             stop.assignment_id in cancelled_assignment_ids
@@ -262,7 +296,6 @@ def validate_route_for_execution(
                 detail="Cancelled assignments must have cancelled route stops.",
             )
 
-    # Only non-cancelled stops take part in route execution.
     stops = get_executable_stops(run.id, db)
 
     if len(stops) != len(active_assignments) * 2:
@@ -387,7 +420,9 @@ def validate_next_stop(
 )
 def create_dispatch_run(
     payload: DispatchRunCreate,
+    request: Request,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> DispatchRun:
     try:
         begin_write_transaction(db)
@@ -429,6 +464,21 @@ def create_dispatch_run(
         )
 
         db.add(run)
+        db.flush()
+
+        audit_dispatch_event(
+            db,
+            request,
+            current_user,
+            action="dispatch_run.created",
+            resource_type="dispatch_run",
+            resource_id=run.id,
+            details={
+                "vehicle_id": run.vehicle_id,
+                "status": run.status,
+            },
+        )
+
         db.commit()
         db.refresh(run)
 
@@ -460,8 +510,22 @@ def list_dispatch_runs(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> list[DispatchRun]:
     query = select(DispatchRun)
+
+    if current_user.role == "operator":
+        assigned_vehicle_ids = get_operator_vehicle_ids(
+            current_user.id,
+            db,
+        )
+
+        if not assigned_vehicle_ids:
+            return []
+
+        query = query.where(
+            DispatchRun.vehicle_id.in_(assigned_vehicle_ids)
+        )
 
     if run_status is not None:
         query = query.where(DispatchRun.status == run_status)
@@ -497,7 +561,9 @@ def get_dispatch_run(
 )
 def optimize_dispatch_run(
     dispatch_run_id: int,
+    request: Request,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> DispatchRunDetail:
     """Optimize a draft run and persist its ordered route stops."""
     try:
@@ -706,6 +772,22 @@ def optimize_dispatch_run(
         run.optimized_at = datetime.now(timezone.utc)
         run.status = "optimized"
 
+        audit_dispatch_event(
+            db,
+            request,
+            current_user,
+            action="dispatch_run.optimized",
+            resource_type="dispatch_run",
+            resource_id=run.id,
+            details={
+                "algorithm": result.algorithm,
+                "total_distance_m": result.total_distance_m,
+                "active_assignment_count": len(assignments),
+                "stop_count": len(result.stops),
+                "status": run.status,
+            },
+        )
+
         db.commit()
         db.refresh(run)
 
@@ -735,7 +817,9 @@ def optimize_dispatch_run(
 def assign_delivery(
     dispatch_run_id: int,
     payload: AssignmentCreate,
+    request: Request,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> DeliveryAssignment:
     try:
         begin_write_transaction(db)
@@ -836,6 +920,22 @@ def assign_delivery(
         )
 
         db.add_all([pickup_stop, delivery_stop])
+
+        audit_dispatch_event(
+            db,
+            request,
+            current_user,
+            action="delivery.assigned",
+            resource_type="delivery_assignment",
+            resource_id=assignment.id,
+            details={
+                "dispatch_run_id": run.id,
+                "delivery_id": delivery.id,
+                "vehicle_id": run.vehicle_id,
+                "status": assignment.status,
+            },
+        )
+
         db.commit()
         db.refresh(assignment)
 
@@ -863,7 +963,9 @@ def assign_delivery(
 def cancel_assignment(
     dispatch_run_id: int,
     assignment_id: int,
+    request: Request,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> DeliveryAssignment:
     try:
         begin_write_transaction(db)
@@ -903,6 +1005,21 @@ def cancel_assignment(
         for stop in stops:
             stop.status = "cancelled"
 
+        audit_dispatch_event(
+            db,
+            request,
+            current_user,
+            action="delivery_assignment.cancelled",
+            resource_type="delivery_assignment",
+            resource_id=assignment.id,
+            details={
+                "dispatch_run_id": run.id,
+                "delivery_id": assignment.delivery_id,
+                "cancelled_stop_count": len(stops),
+                "status": assignment.status,
+            },
+        )
+
         db.commit()
         db.refresh(assignment)
 
@@ -926,7 +1043,9 @@ def cancel_assignment(
 )
 def mark_dispatch_run_ready(
     dispatch_run_id: int,
+    request: Request,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> DispatchRunDetail:
     try:
         begin_write_transaction(db)
@@ -946,6 +1065,16 @@ def mark_dispatch_run_ready(
         validate_route_for_execution(run, db)
 
         run.status = "ready"
+
+        audit_dispatch_event(
+            db,
+            request,
+            current_user,
+            action="dispatch_run.ready",
+            resource_type="dispatch_run",
+            resource_id=run.id,
+            details={"status": run.status},
+        )
 
         db.commit()
         db.refresh(run)
@@ -970,7 +1099,9 @@ def mark_dispatch_run_ready(
 )
 def start_dispatch_run(
     dispatch_run_id: int,
+    request: Request,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> DispatchRunDetail:
     try:
         begin_write_transaction(db)
@@ -1006,6 +1137,16 @@ def start_dispatch_run(
 
         run.status = "in_progress"
 
+        audit_dispatch_event(
+            db,
+            request,
+            current_user,
+            action="dispatch_run.started",
+            resource_type="dispatch_run",
+            resource_id=run.id,
+            details={"status": run.status},
+        )
+
         db.commit()
         db.refresh(run)
 
@@ -1030,7 +1171,9 @@ def start_dispatch_run(
 def arrive_at_route_stop(
     dispatch_run_id: int,
     stop_id: int,
+    request: Request,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> DispatchRunDetail:
     try:
         begin_write_transaction(db)
@@ -1066,6 +1209,21 @@ def arrive_at_route_stop(
         stop.status = "arrived"
         stop.arrived_at = datetime.now(timezone.utc)
 
+        audit_dispatch_event(
+            db,
+            request,
+            current_user,
+            action="route_stop.arrived",
+            resource_type="route_stop",
+            resource_id=stop.id,
+            details={
+                "dispatch_run_id": run.id,
+                "assignment_id": stop.assignment_id,
+                "stop_type": stop.stop_type,
+                "status": stop.status,
+            },
+        )
+
         db.commit()
         db.refresh(run)
 
@@ -1090,7 +1248,9 @@ def arrive_at_route_stop(
 def complete_route_stop(
     dispatch_run_id: int,
     stop_id: int,
+    request: Request,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> DispatchRunDetail:
     try:
         begin_write_transaction(db)
@@ -1120,7 +1280,6 @@ def complete_route_stop(
                 detail="A route stop must be marked arrived before it can be completed.",
             )
 
-        # Cancelled stops are excluded from the executable route.
         stops = get_executable_stops(run.id, db)
         validate_next_stop(stop, stops)
 
@@ -1160,6 +1319,9 @@ def complete_route_stop(
                 409,
                 detail="The assigned delivery no longer exists.",
             )
+
+        previous_assignment_status = assignment.status
+        previous_delivery_status = delivery.status
 
         if stop.stop_type == "pickup":
             if assignment.status != "assigned":
@@ -1238,6 +1400,40 @@ def complete_route_stop(
                 )
 
             run.status = "completed"
+
+        audit_dispatch_event(
+            db,
+            request,
+            current_user,
+            action="route_stop.completed",
+            resource_type="route_stop",
+            resource_id=stop.id,
+            details={
+                "dispatch_run_id": run.id,
+                "assignment_id": assignment.id,
+                "delivery_id": delivery.id,
+                "stop_type": stop.stop_type,
+                "previous_assignment_status": previous_assignment_status,
+                "assignment_status": assignment.status,
+                "previous_delivery_status": previous_delivery_status,
+                "delivery_status": delivery.status,
+                "dispatch_run_status": run.status,
+            },
+        )
+
+        if run.status == "completed":
+            audit_dispatch_event(
+                db,
+                request,
+                current_user,
+                action="dispatch_run.completed",
+                resource_type="dispatch_run",
+                resource_id=run.id,
+                details={
+                    "completed_assignment_count": len(assignments),
+                    "status": run.status,
+                },
+            )
 
         db.commit()
         db.refresh(run)

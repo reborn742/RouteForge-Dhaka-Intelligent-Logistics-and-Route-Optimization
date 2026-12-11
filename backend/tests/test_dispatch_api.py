@@ -1,7 +1,11 @@
 
 from types import SimpleNamespace
 
+from fastapi.testclient import TestClient
+
 from app.api.v1.endpoints import dispatch as dispatch_endpoint
+from app.core.security import create_access_token, get_password_hash
+from app.models.user import User
 
 
 def create_vehicle(client, **overrides):
@@ -163,6 +167,36 @@ def arrive_at_stop(client, run_id, stop_id):
 def complete_stop(client, run_id, stop_id):
     return client.post(
         f"/api/v1/dispatch/runs/{run_id}/stops/{stop_id}/complete"
+    )
+
+
+def create_role_client(
+    api_app,
+    testing_session_local,
+    role,
+    email,
+):
+    """Create an authenticated test client for a specific role."""
+
+    with testing_session_local() as db:
+        user = User(
+            email=email,
+            full_name=f"RouteForge Test {role.title()}",
+            password_hash=get_password_hash(
+                "RouteForgeTestAccount123!"
+            ),
+            role=role,
+            is_active=True,
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+
+        token = create_access_token(subject=user.id)
+
+    return TestClient(
+        api_app,
+        headers={"Authorization": f"Bearer {token}"},
     )
 
 
@@ -507,195 +541,206 @@ def test_optimization_returns_service_unavailable_when_graph_is_missing(
 
 
 # ---------------------------------------------------------------------------
-# Milestone 4: route execution and delivery lifecycle tests
+# Route execution and delivery lifecycle tests
 # ---------------------------------------------------------------------------
 
 
-def test_dispatch_run_full_execution_lifecycle(client, monkeypatch):
-    vehicle = create_vehicle(client)
-    delivery = create_delivery(client)
-    run = create_dispatch_run(client, vehicle["id"])
-    assignment = assign_delivery(client, run["id"], delivery["id"])
-
-    optimized = optimize_run(
-        client,
-        monkeypatch,
-        run["id"],
-        [delivery["id"]],
-    )
-
-    assert optimized["status"] == "optimized"
-
-    pickup = get_stop(optimized, assignment["id"], "pickup")
-    delivery_stop = get_stop(optimized, assignment["id"], "delivery")
-
-    ready_response = client.post(
-        f"/api/v1/dispatch/runs/{run['id']}/ready"
-    )
-
-    assert ready_response.status_code == 200, ready_response.text
-    assert ready_response.json()["status"] == "ready"
-
-    start_response = client.post(
-        f"/api/v1/dispatch/runs/{run['id']}/start"
-    )
-
-    assert start_response.status_code == 200, start_response.text
-    assert start_response.json()["status"] == "in_progress"
-
-    pickup_arrival = arrive_at_stop(
-        client,
-        run["id"],
-        pickup["id"],
-    )
-
-    assert pickup_arrival.status_code == 200, pickup_arrival.text
-    assert get_stop(
-        pickup_arrival.json(),
-        assignment["id"],
-        "pickup",
-    )["status"] == "arrived"
-
-    pickup_completion = complete_stop(
-        client,
-        run["id"],
-        pickup["id"],
-    )
-
-    assert pickup_completion.status_code == 200, pickup_completion.text
-    pickup_data = pickup_completion.json()
-
-    assert get_stop(
-        pickup_data,
-        assignment["id"],
-        "pickup",
-    )["status"] == "completed"
-    assert pickup_data["assignments"][0]["status"] == "in_progress"
-
-    delivery_response = client.get(
-        f"/api/v1/deliveries/{delivery['id']}"
-    )
-
-    assert delivery_response.status_code == 200
-    assert delivery_response.json()["status"] == "in_transit"
-
-    delivery_arrival = arrive_at_stop(
-        client,
-        run["id"],
-        delivery_stop["id"],
-    )
-
-    assert delivery_arrival.status_code == 200, delivery_arrival.text
-
-    delivery_completion = complete_stop(
-        client,
-        run["id"],
-        delivery_stop["id"],
-    )
-
-    assert delivery_completion.status_code == 200, delivery_completion.text
-    completed_data = delivery_completion.json()
-
-    assert completed_data["status"] == "completed"
-    assert completed_data["assignments"][0]["status"] == "completed"
-
-    assert get_stop(
-        completed_data,
-        assignment["id"],
-        "delivery",
-    )["status"] == "completed"
-
-    delivery_response = client.get(
-        f"/api/v1/deliveries/{delivery['id']}"
-    )
-
-    assert delivery_response.status_code == 200
-    assert delivery_response.json()["status"] == "delivered"
-
-
-def test_dispatch_execution_rejects_out_of_order_stop(client, monkeypatch):
-    vehicle = create_vehicle(client)
-    delivery = create_delivery(client)
-    run = create_dispatch_run(client, vehicle["id"])
-    assignment = assign_delivery(client, run["id"], delivery["id"])
-
-    optimized = optimize_run(
-        client,
-        monkeypatch,
-        run["id"],
-        [delivery["id"]],
-    )
-
-    pickup = get_stop(optimized, assignment["id"], "pickup")
-    delivery_stop = get_stop(optimized, assignment["id"], "delivery")
-
-    ready_response = client.post(
-        f"/api/v1/dispatch/runs/{run['id']}/ready"
-    )
-    assert ready_response.status_code == 200
-
-    start_response = client.post(
-        f"/api/v1/dispatch/runs/{run['id']}/start"
-    )
-    assert start_response.status_code == 200
-
-    # Delivery cannot be reached before the pickup stop.
-    response = arrive_at_stop(
-        client,
-        run["id"],
-        delivery_stop["id"],
-    )
-
-    assert response.status_code == 409
-
-    # The first optimized stop remains executable.
-    response = arrive_at_stop(
-        client,
-        run["id"],
-        pickup["id"],
-    )
-
-    assert response.status_code == 200, response.text
-
-
-def test_dispatch_stop_cannot_be_completed_before_arrival(
+def test_dispatch_run_full_execution_lifecycle(
     client,
     monkeypatch,
+    operator_client_factory,
 ):
     vehicle = create_vehicle(client)
     delivery = create_delivery(client)
     run = create_dispatch_run(client, vehicle["id"])
     assignment = assign_delivery(client, run["id"], delivery["id"])
 
-    optimized = optimize_run(
-        client,
-        monkeypatch,
-        run["id"],
-        [delivery["id"]],
-    )
+    with operator_client_factory(vehicle["id"], run["id"]) as operator_client:
+        optimized = optimize_run(
+            client,
+            monkeypatch,
+            run["id"],
+            [delivery["id"]],
+        )
 
-    pickup = get_stop(optimized, assignment["id"], "pickup")
+        assert optimized["status"] == "optimized"
 
-    assert client.post(
-        f"/api/v1/dispatch/runs/{run['id']}/ready"
-    ).status_code == 200
+        pickup = get_stop(optimized, assignment["id"], "pickup")
+        delivery_stop = get_stop(optimized, assignment["id"], "delivery")
 
-    assert client.post(
-        f"/api/v1/dispatch/runs/{run['id']}/start"
-    ).status_code == 200
+        ready_response = client.post(
+            f"/api/v1/dispatch/runs/{run['id']}/ready"
+        )
 
-    response = complete_stop(
-        client,
-        run["id"],
-        pickup["id"],
-    )
+        assert ready_response.status_code == 200, ready_response.text
+        assert ready_response.json()["status"] == "ready"
 
-    assert response.status_code == 409
+        start_response = client.post(
+            f"/api/v1/dispatch/runs/{run['id']}/start"
+        )
+
+        assert start_response.status_code == 200, start_response.text
+        assert start_response.json()["status"] == "in_progress"
+
+        pickup_arrival = arrive_at_stop(
+            operator_client,
+            run["id"],
+            pickup["id"],
+        )
+
+        assert pickup_arrival.status_code == 200, pickup_arrival.text
+        assert get_stop(
+            pickup_arrival.json(),
+            assignment["id"],
+            "pickup",
+        )["status"] == "arrived"
+
+        pickup_completion = complete_stop(
+            operator_client,
+            run["id"],
+            pickup["id"],
+        )
+
+        assert pickup_completion.status_code == 200, pickup_completion.text
+        pickup_data = pickup_completion.json()
+
+        assert get_stop(
+            pickup_data,
+            assignment["id"],
+            "pickup",
+        )["status"] == "completed"
+        assert pickup_data["assignments"][0]["status"] == "in_progress"
+
+        delivery_response = client.get(
+            f"/api/v1/deliveries/{delivery['id']}"
+        )
+
+        assert delivery_response.status_code == 200
+        assert delivery_response.json()["status"] == "in_transit"
+
+        delivery_arrival = arrive_at_stop(
+            operator_client,
+            run["id"],
+            delivery_stop["id"],
+        )
+
+        assert delivery_arrival.status_code == 200, delivery_arrival.text
+
+        delivery_completion = complete_stop(
+            operator_client,
+            run["id"],
+            delivery_stop["id"],
+        )
+
+        assert delivery_completion.status_code == 200, delivery_completion.text
+        completed_data = delivery_completion.json()
+
+        assert completed_data["status"] == "completed"
+        assert completed_data["assignments"][0]["status"] == "completed"
+
+        assert get_stop(
+            completed_data,
+            assignment["id"],
+            "delivery",
+        )["status"] == "completed"
+
+        delivery_response = client.get(
+            f"/api/v1/deliveries/{delivery['id']}"
+        )
+
+        assert delivery_response.status_code == 200
+        assert delivery_response.json()["status"] == "delivered"
+
+
+def test_dispatch_execution_rejects_out_of_order_stop(
+    client,
+    monkeypatch,
+    operator_client_factory,
+):
+    vehicle = create_vehicle(client)
+    delivery = create_delivery(client)
+    run = create_dispatch_run(client, vehicle["id"])
+    assignment = assign_delivery(client, run["id"], delivery["id"])
+
+    with operator_client_factory(vehicle["id"], run["id"]) as operator_client:
+        optimized = optimize_run(
+            client,
+            monkeypatch,
+            run["id"],
+            [delivery["id"]],
+        )
+
+        pickup = get_stop(optimized, assignment["id"], "pickup")
+        delivery_stop = get_stop(optimized, assignment["id"], "delivery")
+
+        ready_response = client.post(
+            f"/api/v1/dispatch/runs/{run['id']}/ready"
+        )
+        assert ready_response.status_code == 200
+
+        start_response = client.post(
+            f"/api/v1/dispatch/runs/{run['id']}/start"
+        )
+        assert start_response.status_code == 200
+
+        response = arrive_at_stop(
+            operator_client,
+            run["id"],
+            delivery_stop["id"],
+        )
+
+        assert response.status_code == 409
+
+        response = arrive_at_stop(
+            operator_client,
+            run["id"],
+            pickup["id"],
+        )
+
+        assert response.status_code == 200, response.text
+
+
+def test_dispatch_stop_cannot_be_completed_before_arrival(
+    client,
+    monkeypatch,
+    operator_client_factory,
+):
+    vehicle = create_vehicle(client)
+    delivery = create_delivery(client)
+    run = create_dispatch_run(client, vehicle["id"])
+    assignment = assign_delivery(client, run["id"], delivery["id"])
+
+    with operator_client_factory(vehicle["id"], run["id"]) as operator_client:
+        optimized = optimize_run(
+            client,
+            monkeypatch,
+            run["id"],
+            [delivery["id"]],
+        )
+
+        pickup = get_stop(optimized, assignment["id"], "pickup")
+
+        assert client.post(
+            f"/api/v1/dispatch/runs/{run['id']}/ready"
+        ).status_code == 200
+
+        assert client.post(
+            f"/api/v1/dispatch/runs/{run['id']}/start"
+        ).status_code == 200
+
+        response = complete_stop(
+            operator_client,
+            run["id"],
+            pickup["id"],
+        )
+
+        assert response.status_code == 409
 
 
 def test_dispatch_run_with_cancelled_assignment_can_execute(
     client,
     monkeypatch,
+    operator_client_factory,
 ):
     vehicle = create_vehicle(client)
 
@@ -729,103 +774,262 @@ def test_dispatch_run_with_cancelled_assignment_can_execute(
     assert cancel_response.status_code == 200
     assert cancel_response.json()["status"] == "cancelled"
 
-    optimized = optimize_run(
+    with operator_client_factory(vehicle["id"], run["id"]) as operator_client:
+        optimized = optimize_run(
+            client,
+            monkeypatch,
+            run["id"],
+            [active_delivery["id"]],
+        )
+
+        assert optimized["status"] == "optimized"
+
+        assert len(optimized["assignments"]) == 2
+        assert len(optimized["stops"]) == 4
+
+        cancelled_stops = [
+            stop
+            for stop in optimized["stops"]
+            if stop["assignment_id"] == cancelled_assignment["id"]
+        ]
+
+        assert len(cancelled_stops) == 2
+        assert all(
+            stop["status"] == "cancelled"
+            for stop in cancelled_stops
+        )
+
+        active_pickup = get_stop(
+            optimized,
+            active_assignment["id"],
+            "pickup",
+        )
+        active_delivery_stop = get_stop(
+            optimized,
+            active_assignment["id"],
+            "delivery",
+        )
+
+        assert active_pickup["sequence"] == 1
+        assert active_delivery_stop["sequence"] == 2
+
+        ready_response = client.post(
+            f"/api/v1/dispatch/runs/{run['id']}/ready"
+        )
+
+        assert ready_response.status_code == 200, ready_response.text
+        assert ready_response.json()["status"] == "ready"
+
+        start_response = client.post(
+            f"/api/v1/dispatch/runs/{run['id']}/start"
+        )
+
+        assert start_response.status_code == 200, start_response.text
+
+        assert arrive_at_stop(
+            operator_client,
+            run["id"],
+            active_pickup["id"],
+        ).status_code == 200
+
+        pickup_completion = complete_stop(
+            operator_client,
+            run["id"],
+            active_pickup["id"],
+        )
+
+        assert pickup_completion.status_code == 200, pickup_completion.text
+
+        assert arrive_at_stop(
+            operator_client,
+            run["id"],
+            active_delivery_stop["id"],
+        ).status_code == 200
+
+        delivery_completion = complete_stop(
+            operator_client,
+            run["id"],
+            active_delivery_stop["id"],
+        )
+
+        assert delivery_completion.status_code == 200, delivery_completion.text
+
+        completed_data = delivery_completion.json()
+
+        assert completed_data["status"] == "completed"
+
+        assignment_statuses = {
+            item["id"]: item["status"]
+            for item in completed_data["assignments"]
+        }
+
+        assert assignment_statuses[active_assignment["id"]] == "completed"
+        assert assignment_statuses[cancelled_assignment["id"]] == "cancelled"
+
+        final_cancelled_stops = [
+            stop
+            for stop in completed_data["stops"]
+            if stop["assignment_id"] == cancelled_assignment["id"]
+        ]
+
+        assert len(final_cancelled_stops) == 2
+        assert all(
+            stop["status"] == "cancelled"
+            for stop in final_cancelled_stops
+        )
+
+
+# ---------------------------------------------------------------------------
+# Dispatch execution authorization tests
+# ---------------------------------------------------------------------------
+
+
+def test_admin_and_dispatcher_cannot_execute_route_stops(
+    client,
+    api_app,
+    testing_session_local,
+):
+    vehicle = create_vehicle(client)
+    delivery = create_delivery(client)
+    run = create_dispatch_run(client, vehicle["id"])
+    assignment = assign_delivery(client, run["id"], delivery["id"])
+
+    detail = client.get(
+        f"/api/v1/dispatch/runs/{run['id']}"
+    )
+    assert detail.status_code == 200
+
+    pickup = get_stop(detail.json(), assignment["id"], "pickup")
+
+    admin_arrival = arrive_at_stop(client, run["id"], pickup["id"])
+    assert admin_arrival.status_code == 403, admin_arrival.text
+
+    admin_completion = complete_stop(client, run["id"], pickup["id"])
+    assert admin_completion.status_code == 403, admin_completion.text
+
+    with create_role_client(
+        api_app,
+        testing_session_local,
+        role="dispatcher",
+        email="dispatcher-execution-test@routeforge.test",
+    ) as dispatcher_client:
+        dispatcher_arrival = arrive_at_stop(
+            dispatcher_client,
+            run["id"],
+            pickup["id"],
+        )
+        assert dispatcher_arrival.status_code == 403, dispatcher_arrival.text
+
+        dispatcher_completion = complete_stop(
+            dispatcher_client,
+            run["id"],
+            pickup["id"],
+        )
+        assert dispatcher_completion.status_code == 403, dispatcher_completion.text
+
+
+def test_unassigned_operator_cannot_execute_route_stops(
+    client,
+    api_app,
+    testing_session_local,
+):
+    vehicle = create_vehicle(client)
+    delivery = create_delivery(client)
+    run = create_dispatch_run(client, vehicle["id"])
+    assignment = assign_delivery(client, run["id"], delivery["id"])
+
+    detail = client.get(
+        f"/api/v1/dispatch/runs/{run['id']}"
+    )
+    assert detail.status_code == 200
+
+    pickup = get_stop(detail.json(), assignment["id"], "pickup")
+
+    with create_role_client(
+        api_app,
+        testing_session_local,
+        role="operator",
+        email="unassigned-operator-test@routeforge.test",
+    ) as operator_client:
+        arrival = arrive_at_stop(
+            operator_client,
+            run["id"],
+            pickup["id"],
+        )
+        assert arrival.status_code == 403, arrival.text
+
+        completion = complete_stop(
+            operator_client,
+            run["id"],
+            pickup["id"],
+        )
+        assert completion.status_code == 403, completion.text
+
+
+def test_operator_can_only_list_runs_for_assigned_vehicles(
+    client,
+    operator_client_factory,
+):
+    assigned_vehicle = create_vehicle(client)
+    other_vehicle = create_vehicle(
         client,
-        monkeypatch,
-        run["id"],
-        [active_delivery["id"]],
+        registration_number="DHAKA-TEST-002",
     )
 
-    assert optimized["status"] == "optimized"
+    assigned_run = create_dispatch_run(client, assigned_vehicle["id"])
+    other_run = create_dispatch_run(client, other_vehicle["id"])
 
-    # Cancelled assignment and its stops remain visible in dispatch detail.
-    assert len(optimized["assignments"]) == 2
-    assert len(optimized["stops"]) == 4
+    with operator_client_factory(
+        assigned_vehicle["id"],
+        assigned_run["id"],
+    ) as operator_client:
+        response = operator_client.get("/api/v1/dispatch/runs")
 
-    cancelled_stops = [
-        stop
-        for stop in optimized["stops"]
-        if stop["assignment_id"] == cancelled_assignment["id"]
-    ]
+        assert response.status_code == 200, response.text
 
-    assert len(cancelled_stops) == 2
-    assert all(stop["status"] == "cancelled" for stop in cancelled_stops)
+        returned_ids = {
+            item["id"]
+            for item in response.json()
+        }
 
-    active_pickup = get_stop(
-        optimized,
-        active_assignment["id"],
-        "pickup",
-    )
-    active_delivery_stop = get_stop(
-        optimized,
-        active_assignment["id"],
-        "delivery",
-    )
+        assert assigned_run["id"] in returned_ids
+        assert other_run["id"] not in returned_ids
 
-    assert active_pickup["sequence"] == 1
-    assert active_delivery_stop["sequence"] == 2
+        # Supplying another vehicle's ID must not bypass the assignment filter.
+        filtered_response = operator_client.get(
+            "/api/v1/dispatch/runs",
+            params={"vehicle_id": other_vehicle["id"]},
+        )
 
-    ready_response = client.post(
-        f"/api/v1/dispatch/runs/{run['id']}/ready"
-    )
+        assert filtered_response.status_code == 200
+        assert filtered_response.json() == []
 
-    assert ready_response.status_code == 200, ready_response.text
-    assert ready_response.json()["status"] == "ready"
 
-    start_response = client.post(
-        f"/api/v1/dispatch/runs/{run['id']}/start"
-    )
-
-    assert start_response.status_code == 200, start_response.text
-
-    assert arrive_at_stop(
+def test_operator_cannot_read_dispatch_run_for_unassigned_vehicle(
+    client,
+    operator_client_factory,
+):
+    assigned_vehicle = create_vehicle(client)
+    other_vehicle = create_vehicle(
         client,
-        run["id"],
-        active_pickup["id"],
-    ).status_code == 200
-
-    pickup_completion = complete_stop(
-        client,
-        run["id"],
-        active_pickup["id"],
+        registration_number="DHAKA-TEST-002",
     )
 
-    assert pickup_completion.status_code == 200, pickup_completion.text
+    assigned_run = create_dispatch_run(client, assigned_vehicle["id"])
+    other_run = create_dispatch_run(client, other_vehicle["id"])
 
-    assert arrive_at_stop(
-        client,
-        run["id"],
-        active_delivery_stop["id"],
-    ).status_code == 200
+    with operator_client_factory(
+        assigned_vehicle["id"],
+        assigned_run["id"],
+    ) as operator_client:
+        own_run_response = operator_client.get(
+            f"/api/v1/dispatch/runs/{assigned_run['id']}"
+        )
 
-    delivery_completion = complete_stop(
-        client,
-        run["id"],
-        active_delivery_stop["id"],
-    )
+        assert own_run_response.status_code == 200, own_run_response.text
 
-    assert delivery_completion.status_code == 200, delivery_completion.text
+        other_run_response = operator_client.get(
+            f"/api/v1/dispatch/runs/{other_run['id']}"
+        )
 
-    completed_data = delivery_completion.json()
-
-    assert completed_data["status"] == "completed"
-
-    assignment_statuses = {
-        item["id"]: item["status"]
-        for item in completed_data["assignments"]
-    }
-
-    assert assignment_statuses[active_assignment["id"]] == "completed"
-    assert assignment_statuses[cancelled_assignment["id"]] == "cancelled"
-
-    final_cancelled_stops = [
-        stop
-        for stop in completed_data["stops"]
-        if stop["assignment_id"] == cancelled_assignment["id"]
-    ]
-
-    assert len(final_cancelled_stops) == 2
-    assert all(
-        stop["status"] == "cancelled"
-        for stop in final_cancelled_stops
-    )
+        assert other_run_response.status_code == 403, other_run_response.text

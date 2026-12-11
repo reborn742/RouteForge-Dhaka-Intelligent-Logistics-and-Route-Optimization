@@ -18,16 +18,24 @@ if database_url.get_backend_name() == "sqlite":
     connect_args["check_same_thread"] = False
 
     if database_url.database and database_url.database != ":memory:":
+        # Resolve relative SQLite paths against the RouteForge project root,
+        # not the current working directory.
+        project_root = Path(__file__).resolve().parents[3]
         database_path = Path(database_url.database)
 
         if not database_path.is_absolute():
-            database_path = Path.cwd() / database_path
+            database_path = project_root / database_path
 
+        database_path = database_path.resolve()
         database_path.parent.mkdir(parents=True, exist_ok=True)
+
+        database_url = database_url.set(
+            database=str(database_path)
+        )
 
 
 engine = create_engine(
-    settings.database_url,
+    database_url,
     connect_args=connect_args,
     pool_pre_ping=True,
 )

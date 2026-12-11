@@ -1,4 +1,9 @@
+
 from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import select
+
+from app.models.audit_log import AuditLog
 
 
 def delivery_payload():
@@ -165,3 +170,94 @@ def test_missing_delivery_returns_404(client):
     response = client.get("/api/v1/deliveries/99999")
 
     assert response.status_code == 404
+
+
+def test_delivery_api_writes_audit_events_atomically(
+    client,
+    testing_session_local,
+    test_admin,
+):
+    created_response = client.post(
+        "/api/v1/deliveries",
+        json=delivery_payload(),
+    )
+
+    assert created_response.status_code == 201
+    delivery_id = created_response.json()["id"]
+
+    updated_response = client.patch(
+        f"/api/v1/deliveries/{delivery_id}",
+        json={"priority": 5},
+    )
+
+    assert updated_response.status_code == 200
+    assert updated_response.json()["priority"] == 5
+
+    started_response = client.patch(
+        f"/api/v1/deliveries/{delivery_id}/status",
+        json={"status": "in_transit"},
+    )
+
+    assert started_response.status_code == 200
+
+    completed_response = client.patch(
+        f"/api/v1/deliveries/{delivery_id}/status",
+        json={"status": "delivered"},
+    )
+
+    assert completed_response.status_code == 200
+
+    invalid_response = client.patch(
+        f"/api/v1/deliveries/{delivery_id}/status",
+        json={"status": "pending"},
+    )
+
+    assert invalid_response.status_code == 409
+
+    with testing_session_local() as db:
+        events = list(
+            db.scalars(
+                select(AuditLog)
+                .where(
+                    AuditLog.resource_type == "delivery",
+                    AuditLog.resource_id == str(delivery_id),
+                )
+                .order_by(AuditLog.id)
+            ).all()
+        )
+
+    assert [event.action for event in events] == [
+        "delivery.created",
+        "delivery.updated",
+        "delivery.status_changed",
+        "delivery.status_changed",
+    ]
+
+    assert all(
+        event.actor_user_id == test_admin.id
+        for event in events
+    )
+
+    assert all(event.actor_role == "admin" for event in events)
+
+    assert events[0].details == {
+        "status": "pending",
+        "priority": 3,
+    }
+
+    assert events[1].details == {
+        "changed_fields": ["priority"],
+    }
+
+    assert events[2].details == {
+        "previous_status": "pending",
+        "new_status": "in_transit",
+    }
+
+    assert events[3].details == {
+        "previous_status": "in_transit",
+        "new_status": "delivered",
+    }
+
+    # The rejected transition must not create an audit event.
+    assert len(events) == 4

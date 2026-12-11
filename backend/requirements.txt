@@ -1,11 +1,6 @@
 ﻿
-fastapi
-uvicorn[standard]
-pydantic
-pydantic-settings
-python-multipart
-SQLAlchemy>=2.0,<3.0
-alembic>=1.13,<2.0
+-r requirements-runtime.txt
+
 pytest
 httpx
-
+httpx2==2.18.1

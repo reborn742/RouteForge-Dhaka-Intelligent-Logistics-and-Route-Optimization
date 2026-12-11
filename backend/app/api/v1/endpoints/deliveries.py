@@ -1,12 +1,15 @@
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.v1.dependencies import require_roles
+from app.core.audit import record_audit_event
 from app.db.session import get_db
 from app.models.delivery import Delivery
 from app.models.delivery_assignment import DeliveryAssignment
+from app.models.user import User
 from app.schemas.delivery import (
     DeliveryCreate,
     DeliveryRead,
@@ -65,6 +68,10 @@ def has_active_assignment(
     return assignment_id is not None
 
 
+def get_request_id(request: Request) -> str | None:
+    return getattr(request.state, "request_id", None)
+
+
 @router.post(
     "",
     response_model=DeliveryRead,
@@ -72,14 +79,34 @@ def has_active_assignment(
 )
 def create_delivery(
     payload: DeliveryCreate,
+    request: Request,
     db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles("admin", "dispatcher")
+    ),
 ) -> Delivery:
     delivery = Delivery(**payload.model_dump())
     db.add(delivery)
 
     try:
+        db.flush()
+
+        record_audit_event(
+            db,
+            actor=current_user,
+            action="delivery.created",
+            resource_type="delivery",
+            resource_id=delivery.id,
+            request_id=get_request_id(request),
+            details={
+                "status": delivery.status,
+                "priority": delivery.priority,
+            },
+        )
+
         db.commit()
         db.refresh(delivery)
+
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(
@@ -97,13 +124,16 @@ def list_deliveries(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles("admin", "dispatcher", "viewer")
+    ),
 ) -> list[Delivery]:
     query = select(Delivery)
 
     if delivery_status is not None:
         if delivery_status not in ALLOWED_STATUSES:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Invalid delivery status.",
             )
         query = query.where(Delivery.status == delivery_status)
@@ -124,6 +154,9 @@ def list_deliveries(
 def get_delivery(
     delivery_id: int,
     db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles("admin", "dispatcher", "viewer")
+    ),
 ) -> Delivery:
     return get_delivery_or_404(delivery_id, db)
 
@@ -132,7 +165,11 @@ def get_delivery(
 def update_delivery(
     delivery_id: int,
     payload: DeliveryUpdate,
+    request: Request,
     db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles("admin", "dispatcher")
+    ),
 ) -> Delivery:
     delivery = get_delivery_or_404(delivery_id, db)
 
@@ -155,13 +192,13 @@ def update_delivery(
 
     if not updates:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="At least one field must be supplied.",
         )
 
     if any(value is None for value in updates.values()):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Delivery fields cannot be null.",
         )
 
@@ -180,16 +217,35 @@ def update_delivery(
         and effective_end < effective_start
     ):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Delivery window end must be at or after its start.",
         )
+
+    changed_fields = sorted(
+        field
+        for field, value in updates.items()
+        if getattr(delivery, field) != value
+    )
 
     for field, value in updates.items():
         setattr(delivery, field, value)
 
     try:
+        record_audit_event(
+            db,
+            actor=current_user,
+            action="delivery.updated",
+            resource_type="delivery",
+            resource_id=delivery.id,
+            request_id=get_request_id(request),
+            details={
+                "changed_fields": changed_fields,
+            },
+        )
+
         db.commit()
         db.refresh(delivery)
+
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(
@@ -207,7 +263,11 @@ def update_delivery(
 def update_delivery_status(
     delivery_id: int,
     payload: DeliveryStatusUpdate,
+    request: Request,
     db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles("admin", "dispatcher")
+    ),
 ) -> Delivery:
     delivery = get_delivery_or_404(delivery_id, db)
 
@@ -220,27 +280,45 @@ def update_delivery_status(
             ),
         )
 
-    allowed_next = STATUS_TRANSITIONS[delivery.status]
+    previous_status = delivery.status
+    allowed_next = STATUS_TRANSITIONS[previous_status]
 
     if payload.status not in allowed_next:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
                 f"Cannot change delivery status from "
-                f"'{delivery.status}' to '{payload.status}'."
+                f"'{previous_status}' to '{payload.status}'."
             ),
         )
 
     delivery.status = payload.status
 
     try:
+        record_audit_event(
+            db,
+            actor=current_user,
+            action="delivery.status_changed",
+            resource_type="delivery",
+            resource_id=delivery.id,
+            request_id=get_request_id(request),
+            details={
+                "previous_status": previous_status,
+                "new_status": delivery.status,
+            },
+        )
+
         db.commit()
         db.refresh(delivery)
+
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="The delivery status update conflicts with a database constraint.",
+            detail=(
+                "The delivery status update conflicts with "
+                "a database constraint."
+            ),
         ) from exc
 
     return delivery

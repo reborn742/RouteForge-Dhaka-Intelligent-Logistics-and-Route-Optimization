@@ -1,0 +1,59 @@
+
+name: routeforge
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+
+    restart: unless-stopped
+    init: true
+
+    env_file:
+      - .env.production
+
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      DATABASE_URL: sqlite:////app/data/routeforge.db
+
+    volumes:
+      - ./data:/app/data
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/v1/ready', timeout=10)"
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 240s
+
+    stop_grace_period: 30s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+
+    restart: unless-stopped
+    init: true
+
+    depends_on:
+      backend:
+        condition: service_healthy
+
+    ports:
+      - "${ROUTEFORGE_HTTP_PORT:-8081}:80"
+
+    healthcheck:
+      test:
+        - CMD
+        - nginx
+        - -t
+      interval: 30s
+      timeout: 5s
+      retries: 3

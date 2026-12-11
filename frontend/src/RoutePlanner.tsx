@@ -29,6 +29,7 @@ import type { LatLngExpression } from 'leaflet'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import './App.css'
+import { apiGet, apiPost } from './api'
 
 type Algorithm = 'dijkstra' | 'astar' | 'both'
 type LocationSlot = 'origin' | 'destination'
@@ -99,7 +100,6 @@ interface RoutingResponse {
   algorithm_results: AlgorithmResult[]
 }
 
-const API_BASE = '/api/v1'
 const DHAKA_CENTER: LatLngExpression = [23.7806, 90.407]
 
 function formatNumber(value: number, digits = 2) {
@@ -119,28 +119,6 @@ function toSelectedLocation(place: PlaceResult): SelectedLocation {
     isRoutable: place.is_routable,
     source: 'search',
   }
-}
-
-async function readApiError(response: Response): Promise<string> {
-  try {
-    const body: { detail?: unknown } = await response.json()
-
-    if (typeof body.detail === 'string') {
-      return body.detail
-    }
-
-    if (Array.isArray(body.detail)) {
-      return body.detail
-        .map((item) =>
-          typeof item?.msg === 'string' ? item.msg : 'Invalid request',
-        )
-        .join('; ')
-    }
-  } catch {
-    // The response may not contain JSON.
-  }
-
-  return `Request failed with status ${response.status}.`
 }
 
 function MapViewport({
@@ -219,15 +197,9 @@ function LocationSearchField({
         q: normalizedQuery,
       })
 
-      const response = await fetch(
-        `${API_BASE}/locations/search?${params.toString()}`,
+      const body = await apiGet<LocationSearchResponse>(
+        `/locations/search?${params.toString()}`,
       )
-
-      if (!response.ok) {
-        throw new Error(await readApiError(response))
-      }
-
-      const body = (await response.json()) as LocationSearchResponse
 
       setResults(body.results)
 
@@ -391,7 +363,7 @@ function LocationSearchField({
   )
 }
 
-function App() {
+function RoutePlanner() {
   const [origin, setOrigin] = useState<SelectedLocation | null>(null)
   const [destination, setDestination] =
     useState<SelectedLocation | null>(null)
@@ -480,26 +452,14 @@ function App() {
     setResult(null)
 
     try {
-      const response = await fetch(
-        `${API_BASE}/routing/shortest-path`,
+      const body = await apiPost<RoutingResponse>(
+        '/routing/shortest-path',
         {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            origin: origin.coordinate,
-            destination: destination.coordinate,
-            algorithm,
-          }),
+          origin: origin.coordinate,
+          destination: destination.coordinate,
+          algorithm,
         },
       )
-
-      if (!response.ok) {
-        throw new Error(await readApiError(response))
-      }
-
-      const body = (await response.json()) as RoutingResponse
 
       if (!body.algorithm_results?.length) {
         throw new Error(
@@ -625,8 +585,6 @@ function App() {
             Dhaka map.
           </p>
 
-          {/* Location searches are independent forms.
-              They are deliberately NOT nested inside another form. */}
           <div className="rf-route-form">
             <LocationSearchField
               slot="origin"
@@ -1220,4 +1178,4 @@ function App() {
   )
 }
 
-export default App
+export default RoutePlanner

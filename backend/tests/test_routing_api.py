@@ -6,6 +6,9 @@ from fastapi.testclient import TestClient
 from shapely.geometry import box
 
 from app.api.v1.endpoints import routing
+from app.core.security import create_access_token, get_password_hash
+from app.db.session import get_db
+from app.models.user import User
 
 
 @pytest.fixture
@@ -20,7 +23,7 @@ def graph():
 
 
 @pytest.fixture
-def client(monkeypatch, graph):
+def routing_app(monkeypatch, graph, testing_session_local):
     app = FastAPI()
     app.include_router(routing.router)
 
@@ -42,7 +45,62 @@ def client(monkeypatch, graph):
         fake_nearest_node,
     )
 
-    return TestClient(app)
+    def override_get_db():
+        db = testing_session_local()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    yield app
+
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def client(routing_app, admin_token):
+    with TestClient(
+        routing_app,
+        headers={
+            "Authorization": f"Bearer {admin_token}",
+        },
+    ) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def unauthenticated_client(routing_app):
+    with TestClient(routing_app) as test_client:
+        yield test_client
+
+
+def create_role_client(
+    routing_app,
+    testing_session_local,
+    role: str,
+):
+    with testing_session_local() as db:
+        user = User(
+            email=f"{role}@routing.test",
+            full_name=f"Test {role.title()}",
+            password_hash=get_password_hash("TestPassword123!"),
+            role=role,
+            is_active=True,
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+
+        token = create_access_token(subject=user.id)
+
+    return TestClient(
+        routing_app,
+        headers={
+            "Authorization": f"Bearer {token}",
+        },
+    )
 
 
 def request_body(algorithm="both"):
@@ -143,3 +201,48 @@ def test_missing_routing_data_returns_503(client, monkeypatch):
     )
 
     assert response.status_code == 503
+
+
+def test_routing_requires_authentication(unauthenticated_client):
+    response = unauthenticated_client.post(
+        "/routing/shortest-path",
+        json=request_body(),
+    )
+
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize("role", ["operator", "viewer"])
+def test_routing_rejects_unauthorized_roles(
+    routing_app,
+    testing_session_local,
+    role,
+):
+    with create_role_client(
+        routing_app,
+        testing_session_local,
+        role,
+    ) as role_client:
+        response = role_client.post(
+            "/routing/shortest-path",
+            json=request_body(),
+        )
+
+    assert response.status_code == 403
+
+
+def test_dispatcher_can_calculate_routes(
+    routing_app,
+    testing_session_local,
+):
+    with create_role_client(
+        routing_app,
+        testing_session_local,
+        "dispatcher",
+    ) as dispatcher_client:
+        response = dispatcher_client.post(
+            "/routing/shortest-path",
+            json=request_body(),
+        )
+
+    assert response.status_code == 200

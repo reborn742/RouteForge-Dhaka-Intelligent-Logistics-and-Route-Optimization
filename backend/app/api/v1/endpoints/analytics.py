@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import distinct, func, select
 from sqlalchemy.orm import Session
 
+from app.api.v1.dependencies import require_roles
 from app.db.session import get_db
 from app.models.delivery import Delivery
 from app.models.dispatch import DispatchRun
@@ -19,7 +20,13 @@ from app.schemas.analytics import (
 )
 
 
-router = APIRouter(prefix="/analytics", tags=["Analytics"])
+router = APIRouter(
+    prefix="/analytics",
+    tags=["Analytics"],
+    dependencies=[
+        Depends(require_roles("admin", "dispatcher", "viewer")),
+    ],
+)
 
 DISPATCH_STATUSES = (
     "draft",
